@@ -15,7 +15,7 @@ input{width:100%;padding:.8rem;border:1px solid #bbb;border-radius:8px;font-size
 button.p,button.s,button.d{padding:.7rem 1.1rem;border:0;border-radius:8px;font-size:.95rem;cursor:pointer}
 .p{background:#6d3df2;color:#fff}.s{background:#e6e6ef;color:#222}.d{background:#d33;color:#fff;padding:.4rem .7rem!important;font-size:.85rem!important}
 .d:disabled{opacity:.4;cursor:default}
-.new{background:#e8f8ec;border:1px solid #9bd5a8;border-radius:8px;padding:.8rem;margin-bottom:.8rem}
+.new{background:#e8f8ec;border:1px solid #9bd5a8;border-radius:8px;padding:.8rem;margin-bottom:.8rem}.keyrow{display:flex;align-items:center;gap:.6rem;margin-top:.45rem}.keyrow code{flex:1;min-width:0;overflow-wrap:anywhere}.copy{flex-shrink:0;padding:.45rem .8rem!important}
 code{background:#eee;padding:2px 5px;border-radius:4px;word-break:break-all}
 .err{color:#c00;min-height:1.2em}.item{display:flex;justify-content:space-between;align-items:center;gap:.6rem;padding:.7rem 0;border-bottom:1px solid #eee}
 .tag{display:inline-block;background:#ece6ff;color:#4b24c4;border-radius:99px;padding:1px 9px;font-size:.78rem;margin-left:.3rem}
@@ -32,7 +32,7 @@ code{background:#eee;padding:2px 5px;border-radius:4px;word-break:break-all}
 <section id="create" hidden>
   <h1 id="title"></h1>
   <div class="card">
-    <div id="new" class="new" hidden>Yeni anahtar (bir daha gösterilmez):<br><code id="key"></code></div>
+    <div id="new" class="new" hidden>Yeni anahtar (bir daha gösterilmez):<div class="keyrow"><code id="key"></code><button type="button" class="p copy" id="copykey">Kopyala</button></div><div id="copymsg" class="off" aria-live="polite"></div></div>
     <form id="f"><input id="label" placeholder="API Anahtarınıza isim verin" aria-label="API Anahtarınıza isim verin" required maxlength="200">
     <div class="row"><button class="p">Anahtar oluştur</button><button type="button" class="s" id="exit">Çıkış</button></div></form>
     <div id="msg" class="err"></div>
@@ -69,6 +69,7 @@ function route(){const t=Object.keys(PATHS).find(k=>PATHS[k]===location.pathname
 document.querySelectorAll('.opt').forEach(b=>b.onclick=()=>{history.pushState(null,'',PATHS[b.dataset.t]);route();$('label').focus();});
 $('exit').onclick=()=>{history.pushState(null,'','/');route();};
 window.onpopstate=route;route();
+$('copykey').onclick=async()=>{const value=$('key').textContent;if(!value)return;try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(value);}else{const ta=document.createElement('textarea');ta.value=value;ta.style.position='fixed';ta.style.opacity='0';document.body.append(ta);ta.select();const ok=document.execCommand('copy');ta.remove();if(!ok)throw new Error('Kopyalama desteklenmiyor');}$('copymsg').textContent='✓ API anahtarı kopyalandı';$('copykey').textContent='Kopyalandı';setTimeout(()=>{$('copykey').textContent='Kopyala';},1800);}catch(err){$('copymsg').textContent='Kopyalanamadı. Tarayıcı izinlerini kontrol edin.';}};
 $('f').onsubmit=async e=>{e.preventDefault();$('msg').textContent='';
   try{const j=await api('/api/keys/create',{label:$('label').value,type:cur});
     $('key').textContent=j.api_key;$('new').hidden=false;$('label').value='';load();}
