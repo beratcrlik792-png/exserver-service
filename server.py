@@ -1,5 +1,5 @@
 import json, os, secrets, hashlib, threading, tempfile, urllib.request, urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -73,30 +73,45 @@ try:
 except OSError:
     PANEL_HTML = "<!doctype html><html lang='tr'><meta charset='utf-8'><title>ExServer</title><h1>ExServer API</h1>"
 
+TEACHER_SWITCH_DATE = date(2027, 2, 15)
+TRAINING_FILE = os.environ.get("EXAI_TRAINING_FILE", os.path.join(BASE_DIR, "data", "exai_training.jsonl"))
+TRAINING_LOCK = threading.Lock()
+
+def after_teacher_switch():
+    return datetime.now(timezone.utc).date() >= TEACHER_SWITCH_DATE
+
 def upstream_model(model_id):
     env_name = "EXSERVER_MODEL_" + model_id.upper().replace("-", "_").replace(".", "_")
     return os.environ.get(env_name) or os.environ.get("EXSERVER_UPSTREAM_MODEL", "gpt-4o-mini")
 
-def call_chat_provider(model_id, messages, temperature=0.5):
-    base = os.environ.get("EXSERVER_AI_BASE_URL", "").strip()
-    api_key = os.environ.get("EXSERVER_AI_API_KEY", "").strip()
-    if not base or not api_key:
-        raise RuntimeError("AI provider is not configured. Set EXSERVER_AI_BASE_URL and EXSERVER_AI_API_KEY in Railway variables.")
+def append_training_example(model_id, messages, answer):
+    if os.environ.get("EXAI_ARCHIVE_TRAINING", "false").strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    user_text = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
+    sample = user_text + "\n" + answer
+    secret_markers = ("sk-", "gsk_", "ghp_", "github_pat_", "Bearer ", "password=", "api_key=")
+    if any(marker.lower() in sample.lower() for marker in secret_markers):
+        return False
+    record = {"created_at": now(), "model": model_id, "messages": messages[-20:], "completion": answer}
+    directory = os.path.dirname(TRAINING_FILE) or "."
+    os.makedirs(directory, exist_ok=True)
+    with TRAINING_LOCK:
+        with open(TRAINING_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\\n")
+    return True
+
+def call_chat_endpoint(base, api_key, model, messages, temperature=0.5):
+    if not base:
+        raise RuntimeError("AI provider endpoint is not configured.")
     url = base.rstrip("/")
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
-    payload = {
-        "model": upstream_model(model_id),
-        "messages": messages,
-        "temperature": temperature
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
-        method="POST"
-    )
-    timeout = int(os.environ.get("EXSERVER_AI_TIMEOUT", "60"))
+    payload = {"model": model, "messages": messages, "temperature": temperature}
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    timeout = int(os.environ.get("EXSERVER_AI_TIMEOUT", "90"))
     with urllib.request.urlopen(req, timeout=timeout) as response:
         result = json.loads(response.read().decode("utf-8"))
     content = result.get("choices", [{}])[0].get("message", {}).get("content")
@@ -105,6 +120,27 @@ def call_chat_provider(model_id, messages, temperature=0.5):
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("Upstream AI provider returned an empty response.")
     return content.strip()
+
+def call_chat_provider(model_id, messages, temperature=0.5):
+    if after_teacher_switch():
+        student_base = os.environ.get("EXSERVER_STUDENT_BASE_URL", "").strip()
+        student_key = os.environ.get("EXSERVER_STUDENT_API_KEY", "").strip()
+        student_model = os.environ.get("EXSERVER_STUDENT_MODEL", "exai-local")
+        if not student_base:
+            raise RuntimeError("Teacher period ended (2027-02-15), but EXSERVER_STUDENT_BASE_URL is not configured. Deploy the trained student model first.")
+        if not student_key and os.environ.get("EXSERVER_STUDENT_REQUIRE_KEY", "false").lower() == "true":
+            raise RuntimeError("EXSERVER_STUDENT_API_KEY is required for the student endpoint.")
+        return call_chat_endpoint(student_base, student_key, student_model, messages, temperature)
+
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if groq_key:
+        return call_chat_endpoint("https://api.groq.com/openai/v1", groq_key,
+                                  os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"), messages, temperature)
+    base = os.environ.get("EXSERVER_AI_BASE_URL", "").strip()
+    api_key = os.environ.get("EXSERVER_AI_API_KEY", "").strip()
+    if not base or not api_key:
+        raise RuntimeError("Set GROQ_API_KEY in Railway. Optional legacy fallback: EXSERVER_AI_BASE_URL and EXSERVER_AI_API_KEY.")
+    return call_chat_endpoint(base, api_key, upstream_model(model_id), messages, temperature)
 
 def auth_record(handler, body, required_type):
     key = handler.extract(body)
@@ -203,7 +239,11 @@ class Handler(BaseHTTPRequestHandler):
             messages.append({"role": "user", "content": message})
         try:
             answer = call_chat_provider(model, messages, 0.3 if task == "translate" else 0.6)
-            return self.send(200, response_payload(model, answer))
+            archived = False
+            if task == "ai" and not after_teacher_switch():
+                archived = append_training_example(model, messages, answer)
+            mode = "student" if after_teacher_switch() else ("groq-teacher" if os.environ.get("GROQ_API_KEY") else "legacy-provider")
+            return self.send(200, {**response_payload(model, answer), "provider_mode": mode, "training_archived": archived})
         except urllib.error.HTTPError as e:
             detail = e.read(1500).decode("utf-8", "replace")
             return self.send(502, {"success": False, "model": model, "error": "upstream provider error", "details": detail})
@@ -226,7 +266,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/models":
             return self.send(200, {
                 "success": True,
-                "provider_configured": bool(os.environ.get("EXSERVER_AI_BASE_URL") and os.environ.get("EXSERVER_AI_API_KEY")),
+                "provider_configured": bool((os.environ.get("GROQ_API_KEY") if not after_teacher_switch() else os.environ.get("EXSERVER_STUDENT_BASE_URL")) or (os.environ.get("EXSERVER_AI_BASE_URL") and os.environ.get("EXSERVER_AI_API_KEY"))),
+                "provider_mode": "student" if after_teacher_switch() else ("groq-teacher" if os.environ.get("GROQ_API_KEY") else "legacy-provider"),
+                "teacher_switch_date": "2027-02-15",
+                "training_archive_enabled": os.environ.get("EXAI_ARCHIVE_TRAINING", "false").lower() in ("1", "true", "yes", "on"),
                 "default_models": {"ai": DEFAULT_AI_MODEL, "translate": DEFAULT_TRANSLATE_MODEL, "search": DEFAULT_SEARCH_MODEL},
                 "models": {
                     "ai": [{"id": k, "name": v[0], "description": v[1], "developer": "ErdeMix LLC"} for k, v in AI_MODELS.items()],
