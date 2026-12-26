@@ -97,7 +97,7 @@ def append_training_example(model_id, messages, answer):
     os.makedirs(directory, exist_ok=True)
     with TRAINING_LOCK:
         with open(TRAINING_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\\n")
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
     return True
 
 def call_chat_endpoint(base, api_key, model, messages, temperature=0.5):
